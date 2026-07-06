@@ -22,6 +22,20 @@ void handler(int) {
 void install_signal_handler() {
     std::signal(SIGTERM, handler);
     std::signal(SIGINT, handler);
+    std::signal(SIGALRM, handler);
+}
+
+void schedule_internal_timeout(int seconds) {
+    if (seconds <= 0) return;
+    alarm(static_cast<unsigned>(seconds));
+}
+
+[[noreturn]] void force_external_timeout() {
+    alarm(0);
+    std::signal(SIGTERM, SIG_IGN);
+    std::signal(SIGINT, SIG_IGN);
+    std::signal(SIGALRM, SIG_IGN);
+    while (true) pause();
 }
 
 void publish_best_output(std::string output) {

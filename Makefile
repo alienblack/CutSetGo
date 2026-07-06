@@ -5,7 +5,7 @@ SRC := $(shell find src -name '*.cpp' | sort)
 OBJ := $(SRC:src/%.cpp=build/%.o)
 DEP := $(OBJ:.o=.d)
 
-.PHONY: all clean
+.PHONY: all clean submit
 
 all: build/rs_debug
 
@@ -19,6 +19,15 @@ build/%.o: src/%.cpp
 build/rs_submit: CXXFLAGS += -static -s
 build/rs_submit: clean $(OBJ)
 	$(CXX) $(CXXFLAGS) $(OBJ) -o $@
+
+build/lowerbound_submit: CXXFLAGS += -static -s
+build/lowerbound_submit: clean $(OBJ)
+	$(CXX) $(CXXFLAGS) $(OBJ) -o $@
+
+lowerbound_submit: build/lowerbound_submit
+	cp build/lowerbound_submit lowerbound_submit
+
+submit: lowerbound_submit
 
 clean:
 	rm -rf build
