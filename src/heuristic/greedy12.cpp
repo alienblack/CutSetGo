@@ -645,7 +645,7 @@ double seconds_since(std::chrono::steady_clock::time_point start) {
 
 bool should_run_greedy12_tail(int leaves, int residual_leaves) {
     if (env_int("RS_GREEDY12_TAIL", 1) == 0) return false;
-    int min_leaves = env_int("RS_GREEDY12_MIN_LEAVES", 9000);
+    int min_leaves = env_int("RS_GREEDY12_MIN_LEAVES", 5000);
     int min_residual_percent =
         env_int("RS_GREEDY12_MIN_RESIDUAL_PERCENT", 0);
     return leaves >= min_leaves &&

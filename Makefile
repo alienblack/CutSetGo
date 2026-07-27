@@ -17,11 +17,11 @@ build/%.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) -Isrc -c $< -o $@
 
 build/rs_submit: CXXFLAGS += -static -s
-build/rs_submit: clean $(OBJ)
+build/rs_submit: $(OBJ)
 	$(CXX) $(CXXFLAGS) $(OBJ) -o $@
 
 build/lowerbound_submit: CXXFLAGS += -static -s
-build/lowerbound_submit: clean $(OBJ)
+build/lowerbound_submit: $(OBJ)
 	$(CXX) $(CXXFLAGS) $(OBJ) -o $@
 
 lowerbound_submit: build/lowerbound_submit

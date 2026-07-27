@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -78,6 +79,9 @@ Forest run_no_cluster_fallback(const Instance& instance);
 Forest run_final_anytime_tail(
     Forest best, const Instance& instance,
     std::chrono::steady_clock::time_point program_start);
+Forest run_small_lower_bound_rs_portfolio(const Instance& instance,
+                                          const ClusterPlan& plan,
+                                          Forest best);
 
 struct PublishGuard {
     explicit PublishGuard(bool enabled) {
@@ -201,27 +205,32 @@ bool lower_bound_fast_mode_enabled(const Instance& instance) {
            static_cast<double>(threshold_bp) / 100.0;
 }
 
-bool should_run_lower_bound_approx_route(const Instance& instance) {
+bool lower_bound_final_routing_enabled(const Instance& instance) {
+    return instance.has_lower_bound_rule &&
+           env_int("RS_LOWERBOUND_FINAL_ROUTING", 1) != 0;
+}
+
+bool lower_bound_borderline_rs_fallback(const Instance& instance) {
     if (!instance.has_lower_bound_rule) return false;
-    if (env_int("RS_LOWERBOUND_APPROX_ROUTE", 1) == 0) return false;
-    const int threshold_bp = env_int("RS_LOWERBOUND_APPROX_MIN_A_BP", 105);
-    if (instance.lower_bound_factor + 1e-12 >=
-        static_cast<double>(threshold_bp) / 100.0) {
-        return true;
-    }
-    const int combined_threshold_bp =
-        env_int("RS_LOWERBOUND_APPROX_MIN_A_PLUS_B_OVER_N_BP", 107);
-    if (instance.n > 0 &&
-        instance.lower_bound_factor +
-                static_cast<double>(instance.lower_bound_slack) /
-                    static_cast<double>(instance.n) >
-            static_cast<double>(combined_threshold_bp) / 100.0 + 1e-12) {
-        return true;
-    }
-    const int slack_ratio_bp =
-        env_int("RS_LOWERBOUND_APPROX_MIN_B_OVER_N_BP", 105);
-    return static_cast<long long>(instance.lower_bound_slack) * 100LL >
-           static_cast<long long>(instance.n) * slack_ratio_bp;
+    const int min_a_bp = env_int("RS_LOWERBOUND_BORDERLINE_MIN_A_BP", 105);
+    const int max_a_bp = env_int("RS_LOWERBOUND_BORDERLINE_MAX_A_BP", 110);
+    const double min_a = static_cast<double>(min_a_bp) / 100.0;
+    const double max_a = static_cast<double>(max_a_bp) / 100.0;
+    return instance.lower_bound_factor + 1e-12 >= min_a &&
+           instance.lower_bound_factor <= max_a + 1e-12;
+}
+
+bool lower_bound_approx_margin_met(const Instance& instance, int components) {
+    if (!instance.has_lower_bound_rule) return true;
+    if (components <= 1) return true;
+    const long long estimated_lower =
+        (static_cast<long long>(components) * 10LL + 10LL) / 11LL;
+    long double bound =
+        std::floor(static_cast<long double>(instance.lower_bound_factor) *
+                       static_cast<long double>(estimated_lower) +
+                   1e-12L) +
+        static_cast<long double>(instance.lower_bound_slack);
+    return bound + 1e-12L >= static_cast<long double>(components);
 }
 
 void configure_lower_bound_defaults(const Instance& instance) {
@@ -248,17 +257,29 @@ bool should_cap_lower_bound_runtime(const Instance& instance) {
            static_cast<double>(threshold_bp) / 100.0 + 1e-12;
 }
 
-bool should_run_small_lower_bound_rs_timeout(const Instance& instance) {
-    if (!instance.has_lower_bound_rule) return false;
-    if (env_int("RS_SMALL_LOWERBOUND_RS_TIMEOUT", 1) == 0) return false;
-    if (instance.n > env_int("RS_SMALL_LOWERBOUND_RS_MAX_LEAVES", 200)) {
+bool lower_bound_plus_one_margin_met(const Instance& instance, int components) {
+    if (!instance.has_lower_bound_rule) return true;
+    if (components <= 1) return true;
+    long double bound =
+        std::floor(static_cast<long double>(instance.lower_bound_factor) *
+                       static_cast<long double>(components - 1) +
+                   1e-12L) +
+        static_cast<long double>(instance.lower_bound_slack);
+    return bound + 1e-12L >= static_cast<long double>(components);
+}
+
+bool should_print_small_lower_bound_score(const Instance& instance,
+                                          int components) {
+    if (!instance.has_lower_bound_rule) return true;
+    if (components <=
+        env_int("RS_SMALL_LOWERBOUND_ALWAYS_PRINT_MAX_COMPONENTS", 50)) {
+        return true;
+    }
+    if (components >
+        env_int("RS_SMALL_LOWERBOUND_MARGIN_MAX_COMPONENTS", 200)) {
         return false;
     }
-    const int threshold_bp =
-        env_int("RS_SMALL_LOWERBOUND_RS_MIN_A_PLUS_B_BP", 100);
-    return instance.lower_bound_factor +
-               static_cast<double>(instance.lower_bound_slack) >
-           static_cast<double>(threshold_bp) / 100.0 + 1e-12;
+    return lower_bound_plus_one_margin_met(instance, components);
 }
 
 bool should_force_low_slack_timeout(const Instance& instance) {
@@ -421,10 +442,10 @@ void configure_kernel_087_route() {
     set_env_force("RS_LOCAL_CHERRY_KERNEL", "1");
     set_env_force("RS_LOCAL_RESTART1_MODE", "2");
     set_env_force("RS_LOCAL_RESTART2_MODE", "0");
-    set_env_force("RS_LOCAL_CLUSTER_RESTART1_BUDGET", "750");
-    set_env_force("RS_LOCAL_RESIDUAL_RESTART1_BUDGET", "750");
-    set_env_force("RS_LOCAL_CLUSTER_RESTART2_BUDGET", "128");
-    set_env_force("RS_LOCAL_RESIDUAL_RESTART2_BUDGET", "128");
+    set_env_force("RS_LOCAL_CLUSTER_RESTART1_BUDGET", "256");
+    set_env_force("RS_LOCAL_RESIDUAL_RESTART1_BUDGET", "256");
+    set_env_force("RS_LOCAL_CLUSTER_RESTART2_BUDGET", "0");
+    set_env_force("RS_LOCAL_RESIDUAL_RESTART2_BUDGET", "0");
     set_env_force("RS_LOCAL_CLUSTER_RESTART2_MIN_LEAVES", "80");
     set_env_force("RS_LOCAL_RESIDUAL_RESTART2_MIN_LEAVES", "80");
     set_env_force("RS_LOCAL_CLUSTER_PORTFOLIO_BUDGET", "0");
@@ -1182,6 +1203,36 @@ Forest run_no_cluster_fallback(const Instance& instance) {
     return best;
 }
 
+Forest run_small_lower_bound_rs_portfolio(const Instance& instance,
+                                          const ClusterPlan& plan,
+                                          Forest best) {
+    if (std::getenv("RS_DISABLE_CLUSTER_SOLVER") == nullptr &&
+        env_int("RS_SMALL_LOWERBOUND_PORTFOLIO_NORMAL", 1) != 0 &&
+        !plan.clusters.empty()) {
+        Forest clustered;
+        if (run_cluster_solver(instance.t1, instance.t2, clustered)) {
+            keep_if_better(std::move(clustered), instance, best);
+        }
+    }
+
+    if (env_int("RS_SMALL_LOWERBOUND_PORTFOLIO_DIRECT", 1) != 0) {
+        Forest direct = run_no_cluster_fallback(instance);
+        keep_if_better(std::move(direct), instance, best);
+    }
+
+    if (env_int("RS_SMALL_LOWERBOUND_PORTFOLIO_KERNEL", 1) != 0) {
+        set_env_force("RS_KERNEL_FIRST_MIN_LEAVES", "0");
+        run_kernel_first_default_route(instance, best);
+    }
+
+    if (std::getenv("RS_DEBUG_LOWERBOUND") != nullptr ||
+        std::getenv("RS_DEBUG_CLUSTER_SOLVER") != nullptr) {
+        std::cerr << "rs_small_lowerbound_portfolio_done components="
+                  << best.active_count << '\n';
+    }
+    return best;
+}
+
 Forest run_final_anytime_tail(
     Forest best, const Instance& instance,
     std::chrono::steady_clock::time_point program_start) {
@@ -1333,8 +1384,11 @@ int main() {
             std::cerr << "failed to initialize singleton forest\n";
             return 1;
         }
+        const bool lower_bound_final_routing =
+            lower_bound_final_routing_enabled(instance);
         publish_best_output(forest_to_output(best, instance.t1));
-        if (should_cap_lower_bound_runtime(instance)) {
+        if (!lower_bound_final_routing &&
+            should_cap_lower_bound_runtime(instance)) {
             schedule_internal_timeout(
                 env_int("RS_LOWERBOUND_TIME_CAP_SECONDS", 300));
         }
@@ -1360,7 +1414,24 @@ int main() {
         }
         if (lower_target_met()) return finish();
 
-        if (should_run_lower_bound_approx_route(instance)) {
+        bool run_lower_bound_borderline_rs = false;
+        if (lower_bound_final_routing) {
+            publish_best_output(std::string{});
+        }
+
+        std::vector<ClusterCandidate> route_candidates;
+        ClusterPlan route_plan;
+        bool route_plan_ready = false;
+        auto ensure_route_plan = [&]() -> ClusterPlan& {
+            if (!route_plan_ready) {
+                route_candidates = find_cluster_candidates(instance.t1, instance.t2);
+                route_plan = build_cluster_plan(instance.t1, route_candidates);
+                route_plan_ready = true;
+            }
+            return route_plan;
+        };
+
+        if (lower_bound_final_routing) {
             Forest approx = run_approx_algorithm(
                 instance,
                 static_cast<double>(env_int("RS_APPROX_ROUTE_SECONDS", 200)));
@@ -1374,27 +1445,54 @@ int main() {
                           << " components=" << approx.active_count << '\n';
             }
             if (approx_check.ok) {
-                best = std::move(approx);
-                publish_best_output(forest_to_output(best, instance.t1));
-                std::cout << forest_to_output(best, instance.t1);
-                return 0;
+                const int approx_k = approx.active_count;
+                if (approx_k <=
+                    env_int("RS_SMALL_LOWERBOUND_APPROX_MAX_COMPONENTS",
+                            250)) {
+                    schedule_internal_timeout(
+                        env_int("RS_SMALL_LOWERBOUND_RS_TIMEOUT_SECONDS",
+                                300));
+                    {
+                        PublishGuard guard(false);
+                        best = run_small_lower_bound_rs_portfolio(
+                            instance, ensure_route_plan(), std::move(best));
+                    }
+                    if (should_print_small_lower_bound_score(
+                            instance, best.active_count)) {
+                        publish_best_output(forest_to_output(best, instance.t1));
+                        std::cout << forest_to_output(best, instance.t1);
+                        return 0;
+                    }
+                    if (std::getenv("RS_DEBUG_LOWERBOUND") != nullptr) {
+                        std::cerr
+                            << "rs_small_lowerbound_portfolio_tle components="
+                            << best.active_count << '\n';
+                    }
+                    force_external_timeout();
+                }
+
+                if (lower_bound_approx_margin_met(instance, approx_k)) {
+                    best = std::move(approx);
+                    publish_best_output(forest_to_output(best, instance.t1));
+                    std::cout << forest_to_output(best, instance.t1);
+                    return 0;
+                }
+            }
+
+            if (lower_bound_borderline_rs_fallback(instance)) {
+                run_lower_bound_borderline_rs = true;
+                set_env_default("RS_GREEDY12_MIN_LEAVES", "0");
+                set_env_default("RS_GREEDY12_RETURN", "0");
+            } else {
+                if (std::getenv("RS_DEBUG_LOWERBOUND") != nullptr) {
+                    std::cerr << "rs_lowerbound_final_tle\n";
+                }
+                force_external_timeout();
             }
         }
 
-        if (should_run_small_lower_bound_rs_timeout(instance)) {
-            schedule_internal_timeout(
-                env_int("RS_SMALL_LOWERBOUND_RS_TIMEOUT_SECONDS", 300));
-            if (std::getenv("RS_DEBUG_LOWERBOUND") != nullptr) {
-                std::cerr << "rs_small_lowerbound_rs_timeout leaves="
-                          << instance.n
-                          << " a_plus_b="
-                          << instance.lower_bound_factor +
-                                 static_cast<double>(instance.lower_bound_slack)
-                          << '\n';
-            }
-        }
-
-        if (should_force_low_slack_timeout(instance)) {
+        if (!run_lower_bound_borderline_rs &&
+            should_force_low_slack_timeout(instance)) {
             if (std::getenv("RS_DEBUG_LOWERBOUND") != nullptr) {
                 double combined =
                     instance.lower_bound_factor +
@@ -1406,11 +1504,10 @@ int main() {
             force_external_timeout();
         }
 
-        std::vector<ClusterCandidate> route_candidates =
-            find_cluster_candidates(instance.t1, instance.t2);
-        ClusterPlan route_plan = build_cluster_plan(instance.t1, route_candidates);
+        ensure_route_plan();
 
-        if (should_force_residue_heavy_timeout(instance, route_plan)) {
+        if (!run_lower_bound_borderline_rs &&
+            should_force_residue_heavy_timeout(instance, route_plan)) {
             if (std::getenv("RS_DEBUG_LOWERBOUND") != nullptr ||
                 std::getenv("RS_DEBUG_CLUSTER_SOLVER") != nullptr) {
                 double combined =
@@ -1540,24 +1637,16 @@ int main() {
 
         if (std::getenv("RS_DISABLE_CLUSTER_SOLVER") == nullptr) {
             const ClusterPlan& plan = route_plan;
-            int route_102_largest_cluster = 0;
-            if (should_run_102_route(instance, plan, route_102_largest_cluster)) {
-                if (env_int("RS_KERNEL_102_ROUTE", 1) != 0 &&
-                    run_kernel_102_route(instance, best)) {
-                    return finish();
-                }
-                best = run_102_route(instance, plan, std::move(best));
-                return finish();
-            }
-            if (run_kernel_cluster_route(instance, best)) {
-                return finish();
-            }
-            if (run_kernel_first_default_route(instance, best)) {
-                return finish();
-            }
             bool greedy12_ran = false;
             bool greedy12_improved = false;
-            if (should_run_greedy12_tail(instance.n, plan.residual_leaves)) {
+            auto try_greedy12_route = [&](bool allow_return) {
+                if (greedy12_ran) {
+                    return allow_return && greedy12_improved &&
+                           env_int("RS_GREEDY12_RETURN", 1) != 0;
+                }
+                if (!should_run_greedy12_tail(instance.n, plan.residual_leaves)) {
+                    return false;
+                }
                 greedy12_ran = true;
                 if (std::getenv("RS_DEBUG_CLUSTER_SOLVER") != nullptr) {
                     std::cerr << "rs_greedy12_start leaves=" << instance.n
@@ -1581,15 +1670,39 @@ int main() {
                         best = std::move(greedy12);
                         greedy12_improved = true;
                         publish_best_output(forest_to_output(best, instance.t1));
-                        if (lower_target_met()) return finish();
-                        if (env_int("RS_GREEDY12_RETURN", 1) != 0) {
-                            return finish();
-                        }
+                        if (lower_target_met()) return true;
+                        return allow_return &&
+                               env_int("RS_GREEDY12_RETURN", 1) != 0;
                     }
                 }
+                return false;
+            };
+
+            const bool early_large_greedy12 =
+                run_lower_bound_borderline_rs ||
+                (env_int("RS_GREEDY12_BEFORE_EXPENSIVE", 1) != 0 &&
+                 instance.n >=
+                     env_int("RS_GREEDY12_EARLY_FALLBACK_MIN_LEAVES", 5000));
+            if (early_large_greedy12) {
+                (void)try_greedy12_route(false);
             }
-            if (greedy12_ran && greedy12_improved &&
-                env_int("RS_GREEDY12_RETURN", 1) != 0) {
+
+            int route_102_largest_cluster = 0;
+            if (should_run_102_route(instance, plan, route_102_largest_cluster)) {
+                if (env_int("RS_KERNEL_102_ROUTE", 1) != 0 &&
+                    run_kernel_102_route(instance, best)) {
+                    return finish();
+                }
+                best = run_102_route(instance, plan, std::move(best));
+                return finish();
+            }
+            if (run_kernel_cluster_route(instance, best)) {
+                return finish();
+            }
+            if (run_kernel_first_default_route(instance, best)) {
+                return finish();
+            }
+            if (try_greedy12_route(true)) {
                 return finish();
             }
             if (plan.clusters.empty()) {
